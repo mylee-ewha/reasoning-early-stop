@@ -352,13 +352,23 @@ def kl_verifier_stops(EX, sc, tau, KL, thr, cost=15.8):
     return stops, extra
 
 
-def kl_diag(EX, SC, fold_of, nfolds, targets, KL, thr, label):
+def kl_diag(EX, SC, fold_of, nfolds, targets, KL, thr, label, excl=frozenset()):
     """전 문제(사분위 없이) 기준: 규칙 단독 vs 규칙+KL 검증기 vs 규칙+gold 검증기.
-    τ 는 팔마다 학습 폴드에서 따로 고른다(목표 절감률을 각자 맞추도록)."""
+    τ 는 팔마다 학습 폴드에서 따로 고른다(목표 절감률을 각자 맞추도록).
+
+    excl: [2026-12-02] 섭동 설정(층·세기)을 고른 파일럿 체인의 ex_id. 주면 그 체인을
+    τ 보정과 평가 양쪽에서 뺀다. detector 학습(SC)은 V-noise 와 무관하므로 그대로 둔다.
+    리뷰 질문 "설정을 고른 체인이 평가에도 들어갔는가" 에 대한 강건성 확인용."""
+    if excl:
+        keep = [i for i, e in enumerate(EX) if e["ex_id"] not in excl]
+        EX = [EX[i] for i in keep]
+        SC = [[s[i] for i in keep] for s in SC]
+        fold_of = np.asarray(fold_of)[keep]
     N = len(EX)
     grp = lambda e: "A" if e["commit"] is not None else ("C" if e["fin"] else "B")
     print("=" * 104)
-    print(f"[KL 검증기] {label}  thr={thr:g}  — 전 문제, 학습 폴드에서 팔마다 τ 따로")
+    print(f"[KL 검증기] {label}  thr={thr:g}  — 전 문제, 학습 폴드에서 팔마다 τ 따로"
+          + (f"  (파일럿 {len(excl)}개 제외, n={N})" if excl else ""))
     print("=" * 104)
     for tgt in targets:
         stR, stK, stV = [None] * N, [None] * N, [None] * N
@@ -448,6 +458,8 @@ def main():
                     help="'18|2', 'all|0.5', 또는 'clean'(노이즈 없는 1 − p_top 기준선)")
     ap.add_argument("--kl-thr", type=float, default=None,
                     help="'수치상 0' 기준. 기본: KL 칸은 음수 KL |값|의 99%% 분위, clean 은 0")
+    ap.add_argument("--kl-exclude", default=None,
+                    help="섭동 설정을 고른 파일럿(vnoise_v3.json)의 ex_id 를 τ 보정·평가에서 뺀다")
     a = ap.parse_args()
     TARGETS = [float(x) for x in a.targets.split(",")]
     a_early = a.early_t
@@ -632,8 +644,16 @@ def main():
                 thr = float(np.quantile(neg, 0.99)) if neg else 0.0
         have = sum(1 for e in EX if e["ex_id"] in KLM)
         print(f"[KL] {a.kl} 칸 {a.kl_cell}: 예제 {have}/{len(EX)} 에 KL 있음, thr={thr:.3g}")
+        excl = set()
+        if a.kl_exclude:
+            excl = {int(r["ex_id"]) for r in json.load(open(a.kl_exclude))}
+            hit = sum(1 for e in EX if e["ex_id"] in excl)
+            grp = lambda e: "A" if e["commit"] is not None else ("C" if e["fin"] else "B")
+            from collections import Counter
+            print(f"[KL] 파일럿 {len(excl)}개 중 평가 집합에 있는 {hit}개 제외 → 평가 {len(EX) - hit}개, "
+                  f"제외된 집단 {dict(Counter(grp(e) for e in EX if e['ex_id'] in excl))}")
         kl_diag(EX, SC, fold_of, a.folds, [float(x) for x in a.targets.split(",")],
-                KLM, thr, a.kl_cell)
+                KLM, thr, a.kl_cell, excl)
 
     _, base_ok = evaluate(EX, [None] * N)
     so, oo = evaluate(EX, [e["commit"] for e in EX])
