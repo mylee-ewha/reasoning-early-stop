@@ -43,8 +43,11 @@ except ImportError:
     sys.exit("sklearn 이 필요합니다")
 
 try:
-    from grade2 import eq_math2 as _eq
-    GRADER = "grade2.eq_math2"
+    # [2026-12-14] CAVES_GRADER=eq_math3 로 probe 표기 착시 보정판을 쓴다. 기본은 eq_math2
+    import grade2 as _g2
+    _GN = os.environ.get("CAVES_GRADER", "eq_math2")
+    _eq = getattr(_g2, _GN)
+    GRADER = f"grade2.{_GN}"
 except Exception:
     import re
     _WS = re.compile(r"\s+")

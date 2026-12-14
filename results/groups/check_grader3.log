@@ -1,0 +1,115 @@
+[eq_math3] CASES 30 + NEG 19 → 통과
+
+(1) 판정 변화 (probe-pred 쌍 12,681개)
+  probe-pred False→True: 84
+  바뀐 쌍 (전부 같은 답이어야 함):
+    ex  14 probe  'sqrt{51}'                                    vs '\\sqrt{51}'
+    ex  14 probe  'sqrt{51}'                                    vs '\\sqrt{51}'
+    ex  14 probe  'sqrt{51}'                                    vs '\\sqrt{51}'
+    ex  14 probe  'sqrt{51}'                                    vs '\\sqrt{51}'
+    ex  14 probe  'sqrt{51}'                                    vs '\\sqrt{51}'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  17 probe  'π'                                           vs '\\pi'
+    ex  74 probe  'cot x'                                       vs '\\cot x'
+    ex  74 probe  'cot x'                                       vs '\\cot x'
+    ex  74 probe  'cot x'                                       vs '\\cot x'
+    ex  74 probe  'cot x'                                       vs '\\cot x'
+    ex  74 probe  'cot x'                                       vs '\\cot x'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+    ex 379 probe  '12^{\\text{th}}'                             vs '12'
+
+(2) hit_null (다른 문제 정답과 우연 일치, 2,500쌍)
+  eq_math2 19 (0.760%)   eq_math3 19 (0.760%)   → 늘어난 0건이 과허용 후보
+
+(3) C 13건 — 팔별 마지막 probe 답 / 끝 절반 probe 중 최종 답과 같은 비율 (eq_math3)
+  ex 14  최종 '\\sqrt{51}'  정답 '\\sqrt{51}'
+    A: 마지막 'sqrt{51}'                                       끝절반 일치 9/9
+    B: 마지막 '\\sqrt{51}'                                     끝절반 일치 9/9
+    C: 마지막 'sqrt(51)'                                       끝절반 일치 9/9
+    D: 마지막 'sqrt(51)'                                       끝절반 일치 9/9
+  ex 17  최종 '\\pi'  정답 '\\pi'
+    A: 마지막 'π'                                              끝절반 일치 20/29
+    B: 마지막 'π'                                              끝절반 일치 28/29
+    C: 마지막 '0'                                              끝절반 일치 11/29
+    D: 마지막 'π'                                              끝절반 일치 29/29
+  ex 36  최종 '7'  정답 '3, 5, 7'
+    A: 마지막 '3'                                              끝절반 일치 0/14
+    B: 마지막 '3'                                              끝절반 일치 0/14
+    C: 마지막 '3'                                              끝절반 일치 0/14
+    D: 마지막 '3'                                              끝절반 일치 0/14
+  ex 74  최종 '\\cot x'  정답 '\\cot x'
+    A: 마지막 'cot x'                                          끝절반 일치 10/10
+    B: 마지막 '\\cot x'                                        끝절반 일치 10/10
+    C: 마지막 'cot x'                                          끝절반 일치 8/10
+    D: 마지막 'cot x'                                          끝절반 일치 10/10
+  ex 102  최종 '(a + 5)(b + 2)'  정답 '(a+5)(b+2)'
+    A: 마지막 'a+5'                                            끝절반 일치 0/6
+    B: 마지막 'a + 5'                                          끝절반 일치 3/6
+    C: 마지막 '(a + 5)(b + 2)'                                 끝절반 일치 6/6
+    D: 마지막 '(a + 5)(b + 2)'                                 끝절반 일치 5/6
+  ex 144  최종 '(15, -29)'  정답 '(15,-29)'
+    A: 마지막 '15'                                             끝절반 일치 0/7
+    B: 마지막 '15'                                             끝절반 일치 0/7
+    C: 마지막 '15'                                             끝절반 일치 0/7
+    D: 마지막 '15'                                             끝절반 일치 0/7
+  ex 312  최종 '(5, \\infty)'  정답 '(5,\\infty)'
+    A: 마지막 '(-\\infty, 5) \\cup (5, \\infty)'               끝절반 일치 0/8
+    B: 마지막 '(-\\infty, 5) \\cup (5, \\infty)'               끝절반 일치 0/8
+    C: 마지막 '(-\\infty, 5)'                                  끝절반 일치 0/8
+    D: 마지막 '(-\\infty, 5)'                                  끝절반 일치 0/8
+  ex 364  최종 '(1, -16, -4, 43)'  정답 '(1,-16,-4,43)'
+    A: 마지막 '(-16, -4, 43)'                                  끝절반 일치 0/8
+    B: 마지막 '(-16, -4, 43)'                                  끝절반 일치 0/8
+    C: 마지막 '(-1, -16, -4, 43)'                              끝절반 일치 0/8
+    D: 마지막 '(-16, -4, 43)'                                  끝절반 일치 0/8
+  ex 379  최종 '12'  정답 '12'
+    A: 마지막 '12^{\\text{th}}'                                끝절반 일치 25/25
+    B: 마지막 '12^{\\text{th}}'                                끝절반 일치 25/25
+    C: 마지막 '12'                                             끝절반 일치 25/25
+    D: 마지막 '12^{\\text{th}}'                                끝절반 일치 25/25
+  ex 382  최종 '\\dfrac{20000}{\\pi}'  정답 '\\frac{20000}{\\pi}'
+    A: 마지막 '20000'                                          끝절반 일치 0/13
+    B: 마지막 '20000'                                          끝절반 일치 0/13
+    C: 마지막 '20000/\\pi'                                     끝절반 일치 13/13
+    D: 마지막 '20000/\\pi'                                     끝절반 일치 13/13
+  ex 420  최종 '\\begin{pmatrix} \\dfrac{16}{49} \\\\ \\dfrac{48}{49} \\\\ \\dfrac{24}{49} \\end{pmatrix}'  정답 '\\begin{pmatrix} 16/49 \\\\ 48/49 \\\\ 24/49 \\end{pmatrix}'
+    A: 마지막 '\\begin{pmatrix} \\dfrac{16}{49} \\\\ \\dfrac{48}{' 끝절반 일치 10/10
+    B: 마지막 '\\begin{pmatrix} \\dfrac{16}{49} \\\\ \\dfrac{48}{' 끝절반 일치 10/10
+    C: 마지막 '\\begin{pmatrix} \\dfrac{16}{49} \\\\ \\dfrac{48}{' 끝절반 일치 10/10
+    D: 마지막 '\\begin{pmatrix} \\dfrac{16}{49} \\\\ \\dfrac{48}{' 끝절반 일치 10/10
+  ex 456  최종 '-2, 1'  정답 '-2,1'
+    A: 마지막 '1'                                              끝절반 일치 0/15
+    B: 마지막 '1'                                              끝절반 일치 0/15
+    C: 마지막 '1'                                              끝절반 일치 0/15
+    D: 마지막 '1'                                              끝절반 일치 0/15
+  ex 495  최종 '(2, 12) \\cup (12, 102)'  정답 '(2,12) \\cup (12,102)'
+    A: 마지막 '(-\\infty, -1) \\cup (-1, 0) \\cup (0, \\infty)' 끝절반 일치 5/9
+    B: 마지막 '(2, 12) \\cup (12, 102)'                        끝절반 일치 9/9
+    C: 마지막 '(-\\infty, 2)'                                  끝절반 일치 7/9
+    D: 마지막 '(2, 12) \\cup (12, 102)'                        끝절반 일치 8/9

@@ -160,6 +160,76 @@ def eq_math2(a, b, use_sympy=True):
     return False
 
 
+# ── eq_math3 (2026-12-14) — probe 표기 착시 4종 ────────────────────
+#   group_subdivide 에서 C 13건 중 5건이 같은 답인데 다르게 채점됐다.
+#     sqrt{51} vs \sqrt{51}, cot x vs \cot x   (probe 가 백슬래시를 빠뜨림)
+#     π vs \pi                                 (유니코드)
+#     12^{\text{th}} vs 12                     (서수)
+#     \begin{pmatrix}…\end vs …\end{pmatrix}   (probe 40토큰 상한에서 잘림)
+#   eq_math2 는 그대로 두고 앞단 정규화만 추가한다. 기본 채점기는 바꾸지 않는다
+#   (CAVES_GRADER=eq_math3 로 켬). 과허용은 CASES3/NEG3 + hit_null 로 점검.
+_UNI = {"π": "\\pi", "−": "-", "×": "\\times", "·": "\\cdot", "∞": "\\infty",
+        "∪": "\\cup", "√": "\\sqrt"}
+_CMDS = ("sqrt", "frac", "dfrac", "pi", "infty", "cup", "cap", "cdot", "times",
+         "sin", "cos", "tan", "cot", "sec", "csc", "log", "ln")
+_NOBS = re.compile(r"(?<![\\A-Za-z])(" + "|".join(_CMDS) + r")(?![A-Za-z])")
+
+
+def _pre3(s):
+    if s is None:
+        return None
+    s = str(s)
+    for k, v in _UNI.items():
+        s = s.replace(k, v)
+    s = _NOBS.sub(r"\\\1", s)
+    s = re.sub(r"\\sqrt(\d+)", r"\\sqrt{\1}", s)           # √51 → \sqrt51 → \sqrt{51}
+    s = re.sub(r"(\d)\s*\^\s*\{?\s*(?:\\text\s*\{\s*)?(st|nd|rd|th)\s*\}?\s*\}?\s*$",
+               r"\1", s)                                   # 12^{\text{th}}
+    s = re.sub(r"(\d)(st|nd|rd|th)\s*$", r"\1", s)          # 12th
+    m = re.fullmatch(r"(.*\\begin\{([pbvB]?matrix)\}.*?)\\end\s*", s, re.S)
+    if m:                                                  # …\end 에서 잘림: 내용은 완결
+        s = m.group(1) + "\\end{" + m.group(2) + "}"
+    return s
+
+
+def eq_math3(a, b, use_sympy=True):
+    if eq_math2(a, b, use_sympy):
+        return True
+    pa, pb = _pre3(a), _pre3(b)
+    if (pa, pb) == (a, b):
+        return False
+    return eq_math2(pa, pb, use_sympy)
+
+
+CASES3 = [("sqrt{51}", "\\sqrt{51}", True), ("cot x", "\\cot x", True),
+          ("π", "\\pi", True), ("12^{\\text{th}}", "12", True), ("12th", "12", True),
+          ("\\begin{pmatrix} \\dfrac{16}{49} \\\\ \\dfrac{48}{49} \\\\ \\dfrac{24}{49} \\end",
+           "\\begin{pmatrix} 16/49 \\\\ 48/49 \\\\ 24/49 \\end{pmatrix}", True),
+          ("2π", "2\\pi", True),
+          # 부분 답은 계속 오답이어야 한다
+          ("1", "-2, 1", False), ("15", "(15, -29)", False), ("a+5", "(a+5)(b+2)", False),
+          ("20000", "\\frac{20000}{\\pi}", False)]
+NEG3 = [("sqrt{50}", "\\sqrt{51}"), ("cot x", "\\tan x"), ("π", "2\\pi"),
+        ("12th", "13"), ("pi", "p"), ("\\begin{pmatrix} 1 \\\\ 2 \\end", "(1,3)"),
+        ("ln 2", "\\log 2"), ("x", "\\sqrt{x}")]
+
+
+def selftest3(verbose=True):
+    bad = []
+    for a, b, want in CASES + CASES3:
+        if eq_math3(a, b) != want:
+            bad.append(("CASE", a, b, want))
+    for a, b in NEG + NEG3:
+        if eq_math3(a, b):
+            bad.append(("NEG", a, b, False))
+    if verbose:
+        print(f"[eq_math3] CASES {len(CASES) + len(CASES3)} + NEG {len(NEG) + len(NEG3)} → "
+              f"{'통과' if not bad else f'실패 {len(bad)}건'}")
+        for t, a, b, w in bad:
+            print(f"  [{t}] {a!r} vs {b!r}: 기대 {w}")
+    return not bad
+
+
 # ── 자체 점검 ────────────────────────────────────────────────────
 #   n=500c 의 완주·오답 19건. 마지막 3건은 모델이 답을 하나만 낸 진짜 오답이라
 #   채점기를 고쳐도 오답으로 남아야 한다 — 여기가 True 로 바뀌면 과허용이다
@@ -209,3 +279,4 @@ def selftest(verbose=True):
 
 if __name__ == "__main__":
     selftest()
+    selftest3()

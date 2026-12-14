@@ -1,0 +1,31 @@
+[그룹] results/groups/subdivide_math500_g3.json  채점기 grade2.eq_math3
+  A 396  C 8 [36, 102, 144, 312, 364, 382, 456, 495]  (제외 [14])
+  덤프 6층 = 모델 층 [9, 18, 27, 31, 35, 36] → 레이어 36 를 인덱스 5 로 읽는다
+  읽는 중 2,000/104,676  읽는 중 42,000/104,676  읽는 중 82,000/104,676  읽기 완료 104,676 행, 레이어 5            
+  PCA 256: A-fit 32,480행, 설명분산 65.6%
+  행 수: A-ref pre 8,118 / post 23,418  C-settled 703  C-all 1,235
+
+(1) Mahalanobis — A-ref post 의 95/99 분위를 넘는 비율 (분포 안이면 5% / 1%)
+  A-ref post (기준)     5.0% /   1.0%
+  A-ref pre  (감도)    11.3% /   2.5%   ← 여기가 5%/1% 근처면 측정에 감도 없음
+  C-settled             7.4% /   1.0%
+  C-all                 6.4% /   0.8%
+    ex  36  settled 149행    7.4% /   0.7%
+    ex 102  settled  73행    6.8% /   0.0%
+    ex 144  settled  83행    7.2% /   0.0%
+    ex 312  settled  56행    0.0% /   0.0%
+    ex 364  settled   6행    0.0% /   0.0%
+    ex 382  settled 106행    2.8% /   0.9%
+    ex 456  settled 228행   11.8% /   2.2%
+    ex 495  settled   2행    0.0% /   0.0%
+
+(2) 현 detector 점수 AUC
+  A-post vs A-pre      0.729   (감도)
+  A-post vs C-settled  0.522   (0.5 = detector 가 C 를 A-post 와 못 가름)
+  C-settled vs A-pre   0.706
+  점수 중앙: A-pre +0.484  A-post +0.658  C-settled +0.620
+  귀무 50/200  귀무 100/200  귀무 150/200  귀무 200/200
+(3) C-settled vs A-ref post 분리 (C 예제 단위 leave-one-out)
+  관측 AUC 0.679  │ 귀무(가짜 C = A 예제 8개) 중앙 0.511, 95% 0.639  │ p = 0.0249  (하한 0.0050)
+
+[위치 교란 점검] 상대위치만으로 AUC(C-settled vs A-ref post) 0.503  (중앙 C 0.64 / A 0.63)
