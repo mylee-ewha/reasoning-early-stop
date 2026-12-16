@@ -355,7 +355,7 @@ def kl_verifier_stops(EX, sc, tau, KL, thr, cost=15.8):
     return stops, extra
 
 
-def kl_diag(EX, SC, fold_of, nfolds, targets, KL, thr, label, excl=frozenset()):
+def kl_diag(EX, SC, fold_of, nfolds, targets, KL, thr, label, excl=frozenset(), dump=None):
     """전 문제(사분위 없이) 기준: 규칙 단독 vs 규칙+KL 검증기 vs 규칙+gold 검증기.
     τ 는 팔마다 학습 폴드에서 따로 고른다(목표 절감률을 각자 맞추도록).
 
@@ -376,6 +376,7 @@ def kl_diag(EX, SC, fold_of, nfolds, targets, KL, thr, label, excl=frozenset()):
     for tgt in targets:
         stR, stK, stV = [None] * N, [None] * N, [None] * N
         exK, exV = np.zeros(N), np.zeros(N)
+        tauR, tauK = [None] * N, [None] * N
         miss = 0
         for fi in range(nfolds):
             tr = [i for i in range(N) if fold_of[i] != fi]
@@ -394,11 +395,31 @@ def kl_diag(EX, SC, fold_of, nfolds, targets, KL, thr, label, excl=frozenset()):
             for j, i in enumerate(te):
                 stR[i], stK[i], stV[i] = r[j], k[j], v[j]
                 exK[i], exV[i] = ek[j], ev[j]
+                tauR[i], tauK[i] = float(tau), float(tauk)
         _, ob = evaluate(EX, [None] * N)
         sr, orr = evaluate(EX, stR)
         sk, ok = evaluate(EX, stK, exK)
         sv, ov = evaluate(EX, stV, exV)
         n01, n10 = int(np.sum(ok & ~orr)), int(np.sum(~ok & orr))
+        if dump:
+            # [2026-12-16] 손실 미시분석(loss_audit.py)용. 문제마다 폴드·τ·정지 지점·점수 궤적
+            recs = []
+            for i, e in enumerate(EX):
+                kmap = KL.get(e["ex_id"], {})
+                recs.append(dict(
+                    ex_id=int(e["ex_id"]), group=grp(e), fold=int(fold_of[i]),
+                    think_len=int(e["think_len"]), commit=e["commit"], fin=bool(e["fin"]),
+                    pred=e.get("pred"), gold=e["gold"],
+                    tau_rule=tauR[i], tau_kl=tauK[i],
+                    stop_rule=stR[i], stop_kl=stK[i], stop_gold=stV[i],
+                    base_ok=bool(ob[i]), rule_ok=bool(orr[i]), kl_ok=bool(ok[i]), gold_ok=bool(ov[i]),
+                    ts=[int(x) for x in e["ts"]], score=[float(x) for x in SC[fold_of[i]][i]],
+                    probes=e["probes"],
+                    kl={str(t): float(v) for t, v in kmap.items()}))
+            path = dump.replace("{tgt}", f"{int(round(tgt * 100))}")
+            json.dump(dict(label=label, thr=thr, target=tgt, records=recs),
+                      open(path, "w"), ensure_ascii=False)
+            print(f"  [dump] {path}")
         print(f"\n목표 {tgt*100:.0f}%   (KL 이 없어 통과 처리한 발화 {miss}건)")
         print(f"  전체 n={N}  베이스 {ob.mean()*100:5.1f}%  │ 규칙 {orr.mean()*100:5.1f}% / 절감 {sr*100:5.1f}%"
               f"  │ +KL {ok.mean()*100:5.1f}% / {sk*100:5.1f}%  │ +gold {ov.mean()*100:5.1f}% / {sv*100:5.1f}%")
@@ -420,6 +441,105 @@ def kl_diag(EX, SC, fold_of, nfolds, targets, KL, thr, label, excl=frozenset()):
     print("  C 의 망침이 줄고 A·B 의 망침이 늘지 않으면, 같은 절감에서 KL 검증기가 손실을 막은 것.")
     print("  절감은 탈락 1건당 15.8토큰을 비용으로 넣은 값(gold 팔과 같은 조건).")
     print()
+
+
+def label3_rows(EX, idx, A, keep, stride=1, weight="example", window=0, nbins=10):
+    """[2026-12-16] 3값 라벨. 행 t 에서 멈추면 snap_up(t) probe 답을 읽게 되므로
+    그 probe 기준으로 라벨을 단다.
+      1  = 최종 답(완주) / 캡 답(절단)이 끝까지 유지되는 구간 안 (A: commit 이후, B: 꼬리)
+      0  = 그 probe 답이 기준 답과 다름 (C 의 굳은 S 구간 포함)
+      무시 = 기준 답과 같지만 그 뒤에 다시 바뀜(우연한 일치) / 마지막 probe 이후
+
+    weight
+      example : 예제마다 클래스별 가중합 1 (긴 체인이 지배하지 않게) → 전체 양·음 균형
+      row     : 행마다 같은 가중치 → 전체 양·음 균형만
+      posbal  : 상대위치(t/think_len) nbins 구간마다 양·음 가중합을 같게. 학습 분포에서
+                위치가 라벨 정보를 못 주게 만든다(한 클래스만 있는 구간은 가중치 0)
+    window
+      0   : 체인 전체 행
+      K>0 : 꼬리 시작 행 전후 K 행만. 꼬리가 없는 예제(C 등)는 마지막으로 굳은
+            구간(끝 probe 답이 이어진 구간)의 시작부터 K 행"""
+    from bisect import bisect_left
+    from collections import Counter
+    Xs, ys, ws, rps = [], [], [], []
+    st = Counter()
+    for i in idx:
+        e = EX[i]
+        ps = e["probes"]
+        if not ps:
+            continue
+        R = e["pred"] if e["fin"] else ans_at(ps, e["think_len"])
+        safe = [R is not None and p["ans"] is not None and bool(_eq(p["ans"], R)) for p in ps]
+        j = len(ps)
+        while j > 0 and safe[j - 1]:
+            j -= 1
+        tail = ps[j]["t"] if j < len(ps) else None
+        pt = [p["t"] for p in ps]
+        rows, ts = e["rows"], e["ts"]
+        lab = np.full(len(rows), -1)
+        for r, t in enumerate(ts):
+            k = bisect_left(pt, int(t))
+            if k >= len(ps):
+                continue
+            if tail is not None and pt[k] >= tail:
+                lab[r] = 1
+            elif not safe[k]:
+                lab[r] = 0
+        m = lab >= 0
+        if window > 0:
+            if tail is not None:
+                c = int(np.searchsorted(ts, tail))
+                lo, hi = c - window, c + window
+            else:
+                # 끝 probe 답이 이어진 구간의 시작
+                last = ps[-1]["ans"]
+                q = len(ps)
+                while q > 0 and ps[q - 1]["ans"] is not None and last is not None \
+                        and bool(_eq(ps[q - 1]["ans"], last)):
+                    q -= 1
+                c = int(np.searchsorted(ts, pt[min(q, len(ps) - 1)]))
+                lo, hi = c, c + window
+            win = np.zeros(len(rows), bool); win[max(lo, 0):max(hi, 0)] = True
+            m &= win
+        if keep is not None:
+            m &= keep[rows]
+        if stride > 1:
+            sub = np.zeros(len(rows), bool); sub[::stride] = True; m &= sub
+        g = "A" if e["commit"] is not None else ("B" if not e["fin"] else "C")
+        st[(g, "무시")] += int(np.sum(lab == -1))
+        if not m.any():
+            continue
+        yy = lab[m].astype(float)
+        w = np.ones(len(yy))
+        for c_ in (0.0, 1.0):
+            n = int(np.sum(yy == c_))
+            st[(g, int(c_))] += n
+            if n and weight == "example":
+                w[yy == c_] = 1.0 / n
+        Xs.append(A[rows[m]].astype(np.float32)); ys.append(yy); ws.append(w)
+        rps.append(np.asarray(ts[m], float) / max(e["think_len"], 1))
+    y = np.concatenate(ys); w = np.concatenate(ws); rp = np.concatenate(rps)
+    if weight == "posbal":
+        b = np.minimum((rp * nbins).astype(int), nbins - 1)
+        dropped = 0
+        for k in range(nbins):
+            mk = b == k
+            wp, wn = w[mk & (y == 1)].sum(), w[mk & (y == 0)].sum()
+            if wp == 0 or wn == 0:
+                dropped += int(mk.sum()); w[mk] = 0; continue
+            tot = wp + wn
+            w[mk & (y == 1)] *= tot / (2 * wp); w[mk & (y == 0)] *= tot / (2 * wn)
+        st[("posbal", "dropped")] = dropped
+    else:
+        wp, wn = w[y == 1].sum(), w[y == 0].sum()
+        if wp > 0 and wn > 0:
+            w[y == 1] *= (wp + wn) / (2 * wp); w[y == 0] *= (wp + wn) / (2 * wn)
+    keepw = w > 0
+    if not keepw.all():
+        X_all = np.concatenate(Xs)[keepw]; y = y[keepw]; w = w[keepw]
+        Xs = [X_all]
+    w *= len(w) / w.sum()
+    return Xs, [y], w, st
 
 def spearman(x, y):
     m = np.isfinite(x) & np.isfinite(y)
@@ -461,6 +581,19 @@ def main():
                     help="'18|2', 'all|0.5', 또는 'clean'(노이즈 없는 1 − p_top 기준선)")
     ap.add_argument("--kl-thr", type=float, default=None,
                     help="'수치상 0' 기준. 기본: KL 칸은 음수 KL |값|의 99%% 분위, clean 은 0")
+    ap.add_argument("--label3", action="store_true",
+                    help="detector 를 A·B·C 전 행의 3값 라벨(최종 답 유지 구간=1 / 다른 답=0 / "
+                         "우연한 일치=무시)로 학습. 평가·τ 선택은 그대로")
+    ap.add_argument("--label3-stride", type=int, default=1,
+                    help="label3 학습 행을 k 행마다 하나씩만 씀(메모리 절약). 1=전부")
+    ap.add_argument("--label3-weight", choices=("example", "row", "posbal"), default="example",
+                    help="label3 가중치: example(예제별 클래스 합 1) / row(행 동일) / "
+                         "posbal(상대위치 10구간마다 양·음 균형 — 위치 지름길 차단)")
+    ap.add_argument("--label3-window", type=int, default=0,
+                    help="label3 학습 행을 꼬리 시작 전후 K 행으로 제한. 0=체인 전체")
+    ap.add_argument("--dump-stops", default=None,
+                    help="KL 진단의 문제별 정지 지점·τ·점수 궤적을 JSON 으로 저장. "
+                         "경로에 {tgt} 를 넣으면 목표 절감률(%%)로 바뀐다")
     ap.add_argument("--kl-exclude", default=None,
                     help="섭동 설정을 고른 파일럿(vnoise_v3.json)의 ex_id 를 τ 보정·평가에서 뺀다")
     a = ap.parse_args()
@@ -563,9 +696,20 @@ def main():
                     blk, yy = blk[m], yy[m]
                 Xs.append(blk); ys.append(yy); nneg += len(yy)
 
+        SW = None
+        if a.label3:
+            # [2026-12-16] 위의 commit ±K 창 대신 A·B·C 전 행을 3값 라벨로
+            tr_idx = [i for i in range(N) if i not in te_set]
+            Xs, ys, SW, st3 = label3_rows(EX, tr_idx, A, keep, a.label3_stride,
+                                          a.label3_weight, a.label3_window)
+            print(f"  fold {fi} [label3 weight={a.label3_weight} window={a.label3_window}] 행 수 "
+                  + "  ".join(f"{g}: +{st3[(g, 1)]:,} / −{st3[(g, 0)]:,} / 무시 {st3[(g, '무시')]:,}"
+                              for g in "ABC")
+                  + (f"  (posbal: 한 클래스뿐인 구간에서 버린 행 {st3[('posbal', 'dropped')]:,})"
+                     if a.label3_weight == "posbal" else ""))
         X, y = np.concatenate(Xs), np.concatenate(ys)
         sc = StandardScaler().fit(X)
-        cw = "balanced" if nneg else None
+        cw = "balanced" if (nneg and SW is None) else None
         Z = sc.transform(X)
         pc = sc2 = None
         if a.pca:
@@ -584,7 +728,7 @@ def main():
             return Zr
 
         clf = RidgeClassifierCV(alphas=(1e1, 1e2, 1e3, 1e4, 1e5),
-                                class_weight=cw).fit(Z, y)
+                                class_weight=cw).fit(Z, y, sample_weight=SW)
         al = clf.alpha_
         edge = (" ** 가장 약한 끝값" if al == 1e1 else
                 " ** 가장 강한 끝값" if al == 1e5 else "")
@@ -656,7 +800,7 @@ def main():
             print(f"[KL] 파일럿 {len(excl)}개 중 평가 집합에 있는 {hit}개 제외 → 평가 {len(EX) - hit}개, "
                   f"제외된 집단 {dict(Counter(grp(e) for e in EX if e['ex_id'] in excl))}")
         kl_diag(EX, SC, fold_of, a.folds, [float(x) for x in a.targets.split(",")],
-                KLM, thr, a.kl_cell, excl)
+                KLM, thr, a.kl_cell, excl, a.dump_stops)
 
     _, base_ok = evaluate(EX, [None] * N)
     so, oo = evaluate(EX, [e["commit"] for e in EX])
