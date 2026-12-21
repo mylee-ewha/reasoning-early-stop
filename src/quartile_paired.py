@@ -461,7 +461,7 @@ def label3_rows(EX, idx, A, keep, stride=1, weight="example", window=0, nbins=10
             구간(끝 probe 답이 이어진 구간)의 시작부터 K 행"""
     from bisect import bisect_left
     from collections import Counter
-    Xs, ys, ws, rps = [], [], [], []
+    Xs, ys, ws, rps, tas = [], [], [], [], []
     st = Counter()
     for i in idx:
         e = EX[i]
@@ -518,7 +518,9 @@ def label3_rows(EX, idx, A, keep, stride=1, weight="example", window=0, nbins=10
                 w[yy == c_] = 1.0 / n
         Xs.append(A[rows[m]].astype(np.float32)); ys.append(yy); ws.append(w)
         rps.append(np.asarray(ts[m], float) / max(e["think_len"], 1))
+        tas.append(np.asarray(ts[m], float))
     y = np.concatenate(ys); w = np.concatenate(ws); rp = np.concatenate(rps)
+    ta = np.concatenate(tas)
     if weight == "posbal":
         b = np.minimum((rp * nbins).astype(int), nbins - 1)
         dropped = 0
@@ -537,9 +539,67 @@ def label3_rows(EX, idx, A, keep, stride=1, weight="example", window=0, nbins=10
     keepw = w > 0
     if not keepw.all():
         X_all = np.concatenate(Xs)[keepw]; y = y[keepw]; w = w[keepw]; rp = rp[keepw]
+        ta = ta[keepw]
         Xs = [X_all]
     w *= len(w) / w.sum()
-    return Xs, [y], w, st, rp
+    return Xs, [y], w, st, rp, ta
+
+
+def position_concept(rp, tabs=None, nbins=10):
+    """[2026-12-21] 지울 '위치 개념' 행렬. 상대위치 구간 one-hot + 상대위치 자체.
+    구간 one-hot 을 넣는 이유: 상대위치의 비선형 함수(앞쪽/중간/끝)도 구간 해상도까지
+    선형으로 지우기 위해서. tabs(절대 위치 t) 를 주면 log t 도 같이 지운다."""
+    b = np.minimum((rp * nbins).astype(int), nbins - 1)
+    C = [np.eye(nbins)[b], rp[:, None]]
+    if tabs is not None:
+        C.append(np.log(np.maximum(tabs, 1.0))[:, None])
+    return np.concatenate(C, 1)
+
+
+def leace_fit(Z, C, eps=1e-8):
+    """[2026-12-21] LEACE (Belrose et al. 2023) 닫힌 형태 선형 개념 소거.
+    r(z) = z − W⁺ P_{W Σ_zc} W (z − μ),  W = Σ_zz^{-1/2}.
+    학습 행에서 r(Z) 와 C 의 공분산이 정확히 0 → 어떤 선형 회귀/분류도 r(Z) 에서 C 를
+    상수 이상으로 못 맞힌다. 같은 조건에서 바뀌는 양(제곱 거리)을 최소로 하는 소거.
+    반환: (erase 함수, 투영 P (d×d), μ, 소거 랭크)"""
+    Z = np.asarray(Z, np.float64)
+    mu = Z.mean(0)
+    Xc = Z - mu
+    Cc = C - C.mean(0)
+    n = len(Z)
+    S = Xc.T @ Xc / n
+    ev, V = np.linalg.eigh(S)
+    ok = ev > eps * ev.max()
+    V, ev = V[:, ok], ev[ok]
+    W = (V / np.sqrt(ev)) @ V.T
+    Winv = (V * np.sqrt(ev)) @ V.T
+    Szc = Xc.T @ Cc / n
+    U, s, _ = np.linalg.svd(W @ Szc, full_matrices=False)
+    U = U[:, s > 1e-10 * max(s.max(), 1e-30)]
+    P = Winv @ U @ U.T @ W
+
+    def erase(X):
+        X = np.asarray(X, np.float64)
+        return (X - (X - mu) @ P.T).astype(np.float32)
+    return erase, P, mu, U.shape[1]
+
+
+def diffmeans_posbal(Z, y, w, rp, nbins=10):
+    """[2026-12-21] 위치 균형 평균 차이 방향 (Tree-Ising 식 diff-in-means 의 위치 통제판).
+    상대위치 nbins 구간마다 (가중) 양성 평균 − 음성 평균을 구하고 구간 평균을 낸다.
+    학습 하이퍼파라미터 없음. 한 클래스만 있는 구간은 건너뜀."""
+    b = np.minimum((rp * nbins).astype(int), nbins - 1)
+    ds, used = [], 0
+    for k in range(nbins):
+        mk = b == k
+        p, q = mk & (y == 1), mk & (y == 0)
+        if not p.any() or not q.any():
+            continue
+        m1 = np.average(Z[p], axis=0, weights=w[p])
+        m0 = np.average(Z[q], axis=0, weights=w[q])
+        ds.append(m1 - m0); used += 1
+    d = np.mean(ds, 0)
+    return d / np.linalg.norm(d), used
 
 
 def train_encoder(Z, y, w, rp, grl, a, seed):
@@ -660,9 +720,13 @@ def main():
                          "posbal(상대위치 10구간마다 양·음 균형 — 위치 지름길 차단)")
     ap.add_argument("--label3-window", type=int, default=0,
                     help="label3 학습 행을 꼬리 시작 전후 K 행으로 제한. 0=체인 전체")
-    ap.add_argument("--detector", choices=("ridge", "enc", "grl"), default="ridge",
+    ap.add_argument("--detector", choices=("ridge", "enc", "grl", "dim"), default="ridge",
                     help="ridge(기존 선형) / enc(작은 인코더, 대조군) / grl(인코더 + 상대위치 "
-                         "적대 헤드, gradient reversal). enc·grl 은 --label3 필요, torch 사용")
+                         "적대 헤드, gradient reversal) / dim(위치 균형 평균 차이 방향, 학습 없음). "
+                         "enc·grl·dim 은 --label3 필요, enc·grl 은 torch 사용")
+    ap.add_argument("--erase", choices=("none", "rel", "relabs"), default="none",
+                    help="[ridge·dim] LEACE 로 위치 개념을 지운 뒤 학습. rel = 상대위치 10구간 "
+                         "one-hot + 상대위치, relabs = 거기에 log t 까지")
     ap.add_argument("--enc-dim", type=int, default=64)
     ap.add_argument("--enc-epochs", type=int, default=8)
     ap.add_argument("--enc-batch", type=int, default=4096)
@@ -779,7 +843,7 @@ def main():
         if a.label3:
             # [2026-12-16] 위의 commit ±K 창 대신 A·B·C 전 행을 3값 라벨로
             tr_idx = [i for i in range(N) if i not in te_set]
-            Xs, ys, SW, st3, RP = label3_rows(EX, tr_idx, A, keep, a.label3_stride,
+            Xs, ys, SW, st3, RP, RP_T = label3_rows(EX, tr_idx, A, keep, a.label3_stride,
                                               a.label3_weight, a.label3_window)
             print(f"  fold {fi} [label3 weight={a.label3_weight} window={a.label3_window}] 행 수 "
                   + "  ".join(f"{g}: +{st3[(g, 1)]:,} / −{st3[(g, 0)]:,} / 무시 {st3[(g, '무시')]:,}"
@@ -806,7 +870,11 @@ def main():
                 Zr = sc2.transform(pc.transform(Zr))
             return Zr
 
-        if a.detector != "ridge":
+        Pe = None
+        if a.detector == "dim":
+            assert a.label3, "--detector dim 은 --label3 와 함께 쓴다 (행별 상대위치가 필요)"
+        if a.detector in ("enc", "grl"):
+            assert a.erase == "none", "--erase 는 ridge·dim 에만"
             # [2026-12-21] 인코더 detector (enc = 대조군, grl = 위치 적대 학습)
             assert a.label3, "--detector enc/grl 은 --label3 와 함께 쓴다 (행별 상대위치가 필요)"
             enc_score, enc_feats, last = train_encoder(Z, y, SW, RP, a.detector == "grl", a, a.seed + fi)
@@ -829,10 +897,50 @@ def main():
             ws.append({})
             clf = None
         else:
-            clf = RidgeClassifierCV(alphas=(1e1, 1e2, 1e3, 1e4, 1e5),
-                                    class_weight=cw).fit(Z, y, sample_weight=SW)
+            # [2026-12-21] --erase: 위치 개념을 LEACE 로 지운 공간에서 ridge / dim 을 학습
+            if a.erase != "none":
+                assert a.label3, "--erase 는 --label3 와 함께 쓴다 (행별 상대위치가 필요)"
+                tabs = RP_T if a.erase == "relabs" else None
+                Cc = position_concept(RP, tabs)
+                erase, Pe, mu_e, rk = leace_fit(Z, Cc)
+                Z = erase(Z)
+                # 점검: 학습 행에서 소거 후 개념과의 최대 |상관|
+                Zc = Z - Z.mean(0); Ccc = Cc - Cc.mean(0)
+                cor = np.abs(Zc.T @ Ccc) / (np.sqrt((Zc ** 2).sum(0))[:, None] *
+                                            np.sqrt((Ccc ** 2).sum(0))[None, :] + 1e-12)
+                print(f"  fold {fi}: [erase={a.erase}] 개념 {Cc.shape[1]}차원, 소거 랭크 {rk}, "
+                      f"학습 행 소거 후 max|corr(특징, 개념)| = {cor.max():.2e}")
+                _pre0 = _pre
+                _pre = lambda Xr, _p=_pre0, _e=erase: _e(_p(Xr))
+            if a.detector == "dim":
+                d_dim, nb = diffmeans_posbal(Z, y, SW, RP)
+                print(f"  fold {fi}: [dim] 위치 균형 평균 차이, 사용 구간 {nb}/10")
+                clf = None
+            else:
+                clf = RidgeClassifierCV(alphas=(1e1, 1e2, 1e3, 1e4, 1e5),
+                                        class_weight=cw).fit(Z, y, sample_weight=SW)
         al = clf.alpha_ if clf is not None else None
-        if clf is None:
+        if a.detector in ("ridge", "dim") and a.label3:
+            # [2026-12-21] 위치 해독 점검 — grl/enc 줄과 같은 형식 (특징 = detector 입력)
+            from sklearn.linear_model import Ridge
+            te_rows = [(e["rows"], np.asarray(e["ts"], float) / max(e["think_len"], 1))
+                       for i, e in enumerate(EX) if i in te_set]
+            zte = _pre(A[np.concatenate([r for r, _ in te_rows])].astype(np.float32))
+            rte = np.concatenate([q for _, q in te_rows])
+            rg = Ridge(alpha=1.0).fit(Z, RP)
+            r2 = 1 - np.mean((rg.predict(zte) - rte) ** 2) / np.var(rte)
+            ste = (zte @ d_dim) if a.detector == "dim" else clf.decision_function(zte)
+            print(f"  fold {fi}: [{a.detector}{'' if a.erase == 'none' else '+' + a.erase}] "
+                  f"시험 폴드: 특징→상대위치 R² {r2:+.3f}, 점수–상대위치 Spearman "
+                  f"{spearman(ste, rte):+.3f}")
+        if a.detector == "dim":
+            coef = d_dim if Pe is None else d_dim - Pe.T @ d_dim
+            w_std = (coef / sc2.scale_) @ pc.components_ if pc is not None else coef
+            ws.append(dict(w_std=w_std.copy(), mean=sc.mean_.copy(),
+                           scale=sc.scale_.copy(), w_h=(w_std/sc.scale_).copy()))
+            for i, e in enumerate(EX):
+                SC[fi][i] = _pre(A[e["rows"]].astype(np.float32)) @ d_dim
+        elif clf is None:
             pass
         else:
             edge = (" ** 가장 약한 끝값" if al == 1e1 else
@@ -846,6 +954,8 @@ def main():
                   + f", alpha={al:g}{edge}")
             # w 를 표준화 공간(4096)으로 되돌려 저장 — PCA 를 써도 v5 와 같은 형식
             coef = clf.coef_.ravel()
+            if Pe is not None:
+                coef = coef - Pe.T @ coef   # 소거 후 공간의 계수를 소거 전 공간으로
             if pc is not None:
                 w_std = (coef / sc2.scale_) @ pc.components_
             else:
