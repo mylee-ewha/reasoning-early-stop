@@ -536,10 +536,79 @@ def label3_rows(EX, idx, A, keep, stride=1, weight="example", window=0, nbins=10
             w[y == 1] *= (wp + wn) / (2 * wp); w[y == 0] *= (wp + wn) / (2 * wn)
     keepw = w > 0
     if not keepw.all():
-        X_all = np.concatenate(Xs)[keepw]; y = y[keepw]; w = w[keepw]
+        X_all = np.concatenate(Xs)[keepw]; y = y[keepw]; w = w[keepw]; rp = rp[keepw]
         Xs = [X_all]
     w *= len(w) / w.sum()
-    return Xs, [y], w, st
+    return Xs, [y], w, st, rp
+
+
+def train_encoder(Z, y, w, rp, grl, a, seed):
+    """[2026-12-21] 작은 인코더 detector. h(PCA256) → z(enc_dim) → commit 로짓.
+    grl=True 이면 z 에서 상대위치(rp)를 맞히는 적대 헤드를 gradient reversal 로 붙여
+    인코더가 위치를 못 읽게 학습한다(DANN). grl=False(대조군 'enc')는 같은 구조에서
+    적대 헤드를 detach 된 z 로만 학습 — 인코더에는 영향 없음(위치 해독 정도 측정용).
+    λ 는 DANN 표준 일정 2/(1+exp(-10p))-1 에 --grl-lambda 를 곱한다."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as Fn
+
+    class _Rev(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, lam):
+            ctx.lam = lam
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, g):
+            return -ctx.lam * g, None
+
+    torch.manual_seed(seed)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    d = Z.shape[1]
+    enc = nn.Sequential(nn.Linear(d, a.enc_dim), nn.GELU(), nn.Dropout(0.1)).to(dev)
+    head = nn.Linear(a.enc_dim, 1).to(dev)
+    adv = nn.Sequential(nn.Linear(a.enc_dim, 32), nn.GELU(), nn.Linear(32, 1)).to(dev)
+    opt = torch.optim.AdamW(list(enc.parameters()) + list(head.parameters()) + list(adv.parameters()),
+                            lr=a.enc_lr, weight_decay=a.enc_wd)
+    X = torch.tensor(Z, dtype=torch.float32, device=dev)
+    Y = torch.tensor(y, dtype=torch.float32, device=dev)
+    W = torch.tensor(w, dtype=torch.float32, device=dev)
+    R = torch.tensor(rp, dtype=torch.float32, device=dev)
+    n, bs = len(Y), a.enc_batch
+    steps = a.enc_epochs * ((n + bs - 1) // bs); k = 0
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    last = {}
+    for ep in range(a.enc_epochs):
+        perm = torch.randperm(n, generator=g).to(dev)
+        for s0 in range(0, n, bs):
+            ix = perm[s0:s0 + bs]
+            p = k / max(steps - 1, 1); k += 1
+            lam = a.grl_lambda * (2.0 / (1.0 + np.exp(-10 * p)) - 1.0) if grl else 0.0
+            z = enc(X[ix])
+            lc = (Fn.binary_cross_entropy_with_logits(head(z).squeeze(-1), Y[ix], reduction="none")
+                  * W[ix]).sum() / W[ix].sum()
+            zr = _Rev.apply(z, lam) if grl else z.detach()
+            la = (((adv(zr).squeeze(-1) - R[ix]) ** 2) * W[ix]).sum() / W[ix].sum()
+            opt.zero_grad(); (lc + la).backward(); opt.step()
+            last = dict(bce=float(lc), pos_mse=float(la), lam=lam)
+    enc.eval(); head.eval(); adv.eval()
+
+    def score(Zr):
+        with torch.no_grad():
+            out = []
+            for s0 in range(0, len(Zr), 8192):
+                out.append(head(enc(torch.tensor(Zr[s0:s0 + 8192], dtype=torch.float32, device=dev)))
+                           .squeeze(-1).cpu().numpy())
+            return np.concatenate(out) if out else np.zeros(0)
+
+    def feats(Zr):
+        with torch.no_grad():
+            out = []
+            for s0 in range(0, len(Zr), 8192):
+                out.append(enc(torch.tensor(Zr[s0:s0 + 8192], dtype=torch.float32, device=dev)).cpu().numpy())
+            return np.concatenate(out) if out else np.zeros((0, a.enc_dim))
+
+    return score, feats, last
 
 def spearman(x, y):
     m = np.isfinite(x) & np.isfinite(y)
@@ -591,6 +660,16 @@ def main():
                          "posbal(상대위치 10구간마다 양·음 균형 — 위치 지름길 차단)")
     ap.add_argument("--label3-window", type=int, default=0,
                     help="label3 학습 행을 꼬리 시작 전후 K 행으로 제한. 0=체인 전체")
+    ap.add_argument("--detector", choices=("ridge", "enc", "grl"), default="ridge",
+                    help="ridge(기존 선형) / enc(작은 인코더, 대조군) / grl(인코더 + 상대위치 "
+                         "적대 헤드, gradient reversal). enc·grl 은 --label3 필요, torch 사용")
+    ap.add_argument("--enc-dim", type=int, default=64)
+    ap.add_argument("--enc-epochs", type=int, default=8)
+    ap.add_argument("--enc-batch", type=int, default=4096)
+    ap.add_argument("--enc-lr", type=float, default=1e-3)
+    ap.add_argument("--enc-wd", type=float, default=1e-4)
+    ap.add_argument("--grl-lambda", type=float, default=1.0,
+                    help="적대 손실 세기 최댓값(DANN 일정에 곱함)")
     ap.add_argument("--dump-stops", default=None,
                     help="KL 진단의 문제별 정지 지점·τ·점수 궤적을 JSON 으로 저장. "
                          "경로에 {tgt} 를 넣으면 목표 절감률(%%)로 바뀐다")
@@ -700,8 +779,8 @@ def main():
         if a.label3:
             # [2026-12-16] 위의 commit ±K 창 대신 A·B·C 전 행을 3값 라벨로
             tr_idx = [i for i in range(N) if i not in te_set]
-            Xs, ys, SW, st3 = label3_rows(EX, tr_idx, A, keep, a.label3_stride,
-                                          a.label3_weight, a.label3_window)
+            Xs, ys, SW, st3, RP = label3_rows(EX, tr_idx, A, keep, a.label3_stride,
+                                              a.label3_weight, a.label3_window)
             print(f"  fold {fi} [label3 weight={a.label3_weight} window={a.label3_window}] 행 수 "
                   + "  ".join(f"{g}: +{st3[(g, 1)]:,} / −{st3[(g, 0)]:,} / 무시 {st3[(g, '무시')]:,}"
                               for g in "ABC")
@@ -727,29 +806,55 @@ def main():
                 Zr = sc2.transform(pc.transform(Zr))
             return Zr
 
-        clf = RidgeClassifierCV(alphas=(1e1, 1e2, 1e3, 1e4, 1e5),
-                                class_weight=cw).fit(Z, y, sample_weight=SW)
-        al = clf.alpha_
-        edge = (" ** 가장 약한 끝값" if al == 1e1 else
-                " ** 가장 강한 끝값" if al == 1e5 else "")
-        print(f"  fold {fi}: 학습 {len(y):,}행"
-              + (f" (commit 없는 완주 음성 {nneg:,}행 포함, "
-                 f"y=1 비율 {y.mean()*100:.1f}%, class_weight=balanced)"
-                 if nneg else "")
-              + (f", PCA {pc.n_components_} (설명분산 "
-                 f"{pc.explained_variance_ratio_.sum()*100:.1f}%)" if pc is not None else "")
-              + f", alpha={al:g}{edge}")
-        # w 를 표준화 공간(4096)으로 되돌려 저장 — PCA 를 써도 v5 와 같은 형식
-        coef = clf.coef_.ravel()
-        if pc is not None:
-            w_std = (coef / sc2.scale_) @ pc.components_
+        if a.detector != "ridge":
+            # [2026-12-21] 인코더 detector (enc = 대조군, grl = 위치 적대 학습)
+            assert a.label3, "--detector enc/grl 은 --label3 와 함께 쓴다 (행별 상대위치가 필요)"
+            enc_score, enc_feats, last = train_encoder(Z, y, SW, RP, a.detector == "grl", a, a.seed + fi)
+            for i, e in enumerate(EX):
+                SC[fi][i] = enc_score(_pre(A[e["rows"]].astype(np.float32)))
+            # 위치 해독 점검: 학습 행의 z → 상대위치 ridge, 시험 폴드 행에서 R²
+            from sklearn.linear_model import Ridge
+            ztr = enc_feats(Z)
+            te_rows = [(e["rows"], np.asarray(e["ts"], float) / max(e["think_len"], 1))
+                       for i, e in enumerate(EX) if i in te_set]
+            zte = enc_feats(_pre(A[np.concatenate([r for r, _ in te_rows])].astype(np.float32)))
+            rte = np.concatenate([q for _, q in te_rows])
+            rg = Ridge(alpha=1.0).fit(ztr, RP)
+            r2 = 1 - np.mean((rg.predict(zte) - rte) ** 2) / np.var(rte)
+            ste = np.concatenate([SC[fi][i] for i in range(N) if i in te_set])
+            print(f"  fold {fi}: [{a.detector}] 학습 {len(y):,}행, z={a.enc_dim}, "
+                  f"epochs={a.enc_epochs}, 마지막 배치 BCE {last['bce']:.3f} / 위치 MSE {last['pos_mse']:.4f}"
+                  f" (λ={last['lam']:.2f})  │  시험 폴드: z→상대위치 R² {r2:+.3f}, "
+                  f"점수–상대위치 Spearman {spearman(ste, rte):+.3f}")
+            ws.append({})
+            clf = None
         else:
-            w_std = coef
-        ws.append(dict(w_std=w_std.copy(), mean=sc.mean_.copy(),
-                       scale=sc.scale_.copy(), w_h=(w_std/sc.scale_).copy()))
-        for i, e in enumerate(EX):
-            SC[fi][i] = clf.decision_function(
-                _pre(A[e["rows"]].astype(np.float32)))
+            clf = RidgeClassifierCV(alphas=(1e1, 1e2, 1e3, 1e4, 1e5),
+                                    class_weight=cw).fit(Z, y, sample_weight=SW)
+        al = clf.alpha_ if clf is not None else None
+        if clf is None:
+            pass
+        else:
+            edge = (" ** 가장 약한 끝값" if al == 1e1 else
+                    " ** 가장 강한 끝값" if al == 1e5 else "")
+            print(f"  fold {fi}: 학습 {len(y):,}행"
+                  + (f" (commit 없는 완주 음성 {nneg:,}행 포함, "
+                     f"y=1 비율 {y.mean()*100:.1f}%, class_weight=balanced)"
+                     if nneg else "")
+                  + (f", PCA {pc.n_components_} (설명분산 "
+                     f"{pc.explained_variance_ratio_.sum()*100:.1f}%)" if pc is not None else "")
+                  + f", alpha={al:g}{edge}")
+            # w 를 표준화 공간(4096)으로 되돌려 저장 — PCA 를 써도 v5 와 같은 형식
+            coef = clf.coef_.ravel()
+            if pc is not None:
+                w_std = (coef / sc2.scale_) @ pc.components_
+            else:
+                w_std = coef
+            ws.append(dict(w_std=w_std.copy(), mean=sc.mean_.copy(),
+                           scale=sc.scale_.copy(), w_h=(w_std/sc.scale_).copy()))
+            for i, e in enumerate(EX):
+                SC[fi][i] = clf.decision_function(
+                    _pre(A[e["rows"]].astype(np.float32)))
 
         # ── 길이 예측기도 같은 폴드에서 맞춘다 (조기 h → log think_len).
         #    로그를 쓰는 이유: think_len 이 668~8192 로 치우쳐 있어 선형으로
