@@ -185,8 +185,13 @@ def fit_t_only(EX):
 
 
 def cands_of(S, n=160):
+    """τ 후보. 행 분위수만 쓰면 '처음 넘는 순간' 규칙에서 발화율이 0%↔90% 로 뛰어
+    중간 절감을 못 고른다(체인이 길수록 심함 — AIME). 문제별 최댓값 분위수를 같이 넣어
+    '발화하는 문제 비율'을 촘촘히 조절한다. [2026-12-22 수정]"""
     v = np.concatenate([s for s in S if len(s)])
-    return list(np.unique(np.quantile(v, np.linspace(0, 1, n)))) + [np.inf]
+    mx = np.array([s.max() for s in S if len(s)])
+    q = np.linspace(0, 1, n)
+    return list(np.unique(np.r_[np.quantile(v, q), np.quantile(mx, q) - 1e-9])) + [np.inf]
 
 
 def losses(EX, ok, base):
@@ -207,7 +212,10 @@ def main():
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--label3-stride", type=int, default=1)
-    ap.add_argument("--targets", default="0.3,0.5")
+    ap.add_argument("--targets", default="0.3,0.5",
+                    help="MATH 설정: τ 를 MATH OOF 에서 이 절감에 맞춰 고정하고 AIME 에 그대로 적용")
+    ap.add_argument("--aime-targets", default="0.1,0.15,0.2",
+                    help="참고 팔: τ 를 AIME 에서 다시 골라 맞출 절감(AIME 오라클 이하로)")
     ap.add_argument("--dump", default=None)
     a = ap.parse_args()
     TG = [float(x) for x in a.targets.split(",")]
@@ -290,42 +298,71 @@ def main():
     print("\n  로지스틱 계수(표준화, MATH OOF): " +
           "  ".join(f"{k}+t[s={c[0]:+.2f}, t={c[1]:+.2f}]" for k, c in coefs.items()))
 
-    dump = {"targets": {}}
+    # ── AIME 오라클 두 개: commit 기준(A만) / + B 꼬리(캡 답이 끝까지 유지되는 구간 시작)
+    def tail_start(e):
+        ps = e["probes"]; R = ans_at(ps, e["think_len"])
+        j = len(ps)
+        while j > 0 and R is not None and ps[j - 1]["ans"] is not None and bool(_eq(ps[j - 1]["ans"], R)):
+            j -= 1
+        return ps[j]["t"] if j < len(ps) else None
+    orc_a, _ = evaluate(EXa, [e["commit"] for e in EXa])
+    orc_b, okb = evaluate(EXa, [e["commit"] if e["commit"] is not None else (None if e["fin"] else tail_start(e))
+                                for e in EXa])
+    print(f"\n  AIME 오라클 절감: commit 기준 {orc_a*100:.1f}%  │  +B 꼬리 {orc_b*100:.1f}% (정확도 {okb.mean()*100:.1f}% — 베이스와 같아야 함)")
+
+    def row(name, ok, sav, st, extra=""):
+        L = losses(EXa, ok, base_a)
+        fired = np.mean([x is not None and x < e["think_len"] for x, e in zip(st, EXa)])
+        return (f"{ok.mean()*100:5.1f}% / {sav*100:5.1f}% (오라클 대비 {sav/orc_a*100:4.0f}%)  "
+                f"발화 {fired*100:3.0f}%  손실 {L['A']}·{L['B']}·{L['C']}{extra}")
+
+    dump = {"targets": {}, "aime_targets": {}, "oracle": dict(commit=orc_a, plus_b_tail=orc_b)}
     for tg in TG:
-        print("\n" + "=" * 118)
-        print(f"(2) 목표 {tg*100:.0f}%  — τ 는 MATH OOF 에서 고정 │ AIME 베이스 {base_a.mean()*100:.1f}%")
-        print("=" * 118)
-        print(f"  {'팔':10s} │ {'MATH OOF':^15s} │ {'AIME, MATH τ':^30s} │ {'AIME, AIME τ (참고)':^24s} │ vs s1 (AIME)   vs t (AIME)")
+        print("\n" + "=" * 128)
+        print(f"(2) MATH 설정 {tg*100:.0f}% (τ 를 MATH OOF 에서 이 절감에 맞춰 고정) → AIME 에 그대로 │ AIME 베이스 {base_a.mean()*100:.1f}%")
+        print("=" * 128)
+        print(f"  {'팔':10s} │ {'MATH OOF':^15s} │ {'AIME, MATH τ':^60s} │ vs s1 (AIME)   vs t (AIME)")
         res = {}
         for name, _ in ARMS:
             Sm, Sa = score_m[name], score_a[name]
-            cm = cands_of(Sm)
-            tau = pick_best(EXm, tg, cm, lambda E, c, S=Sm: rule_stops(E, S, c))
+            tau = pick_best(EXm, tg, cands_of(Sm), lambda E, c, S=Sm: rule_stops(E, S, c))
             sm, okm = evaluate(EXm, rule_stops(EXm, Sm, tau))
             st_a = rule_stops(EXa, Sa, tau)
             sa, oka = evaluate(EXa, st_a)
-            tau2 = pick_best(EXa, tg, cands_of(Sa), lambda E, c, S=Sa: rule_stops(E, S, c))
-            sa2, oka2 = evaluate(EXa, rule_stops(EXa, Sa, tau2))
-            fired = np.mean([s is not None and s < e["think_len"] for s, e in zip(st_a, EXa)])
-            res[name] = dict(tau=float(tau), math=(sm, okm.mean()), aime=(sa, oka), aime_tau=(sa2, oka2.mean()),
-                             fired=fired, stops=st_a)
+            res[name] = dict(tau=float(tau), math=(sm, okm.mean()), aime=(sa, oka), stops=st_a)
         for name, _ in ARMS:
-            r = res[name]; sa, oka = r["aime"]; L = losses(EXa, oka, base_a)
+            r = res[name]; sa, oka = r["aime"]
             pair = lambda o: (int(np.sum(oka & ~o)), int(np.sum(~oka & o)))
             v1 = pair(res["s1"]["aime"][1]); vt = pair(res["t"]["aime"][1])
-            print(f"  {name:10s} │ {r['math'][1]*100:5.1f}% / {r['math'][0]*100:4.1f}% │ "
-                  f"{oka.mean()*100:5.1f}% / {sa*100:5.1f}%  발화 {r['fired']*100:3.0f}%  손실 {L['A']}·{L['B']}·{L['C']} │ "
-                  f"{r['aime_tau'][1]*100:5.1f}% / {r['aime_tau'][0]*100:5.1f}% │ "
+            print(f"  {name:10s} │ {r['math'][1]*100:5.1f}% / {r['math'][0]*100:4.1f}% │ {row(name, oka, sa, r['stops']):60s} │ "
                   f"{v1[0]:3d}:{v1[1]:<3d} p={sign_p(*v1):<7.3g} {vt[0]:3d}:{vt[1]:<3d} p={sign_p(*vt):.3g}")
         dump["targets"][str(tg)] = {n: dict(tau=r["tau"], math_sav=r["math"][0], math_acc=r["math"][1],
                                             aime_sav=r["aime"][0], aime_acc=float(r["aime"][1].mean()),
-                                            aime_tau_sav=r["aime_tau"][0], aime_tau_acc=r["aime_tau"][1],
-                                            fired=r["fired"],
-                                            stops={e["ex_id"]: s for e, s in zip(EXa, r["stops"])})
+                                            stops={e["ex_id"]: x for e, x in zip(EXa, r["stops"])})
                                     for n, r in res.items()}
+
+    # ── 참고: τ 를 AIME 에서 다시 고름(배포 불가). 목표는 AIME 오라클 이하로
+    for tg in [float(x) for x in a.aime_targets.split(",")]:
+        print("\n" + "=" * 128)
+        print(f"(3) 참고 — τ 를 AIME 에서 다시 골라 절감 {tg*100:.0f}% (commit 오라클 {orc_a*100:.1f}% 의 {tg/orc_a*100:.0f}%). 배포 불가, '순서'만의 성능")
+        print("=" * 128)
+        res = {}
+        for name, _ in ARMS:
+            Sa = score_a[name]
+            tau = pick_best(EXa, tg, cands_of(Sa), lambda E, c, S=Sa: rule_stops(E, S, c))
+            st = rule_stops(EXa, Sa, tau); sa, ok = evaluate(EXa, st)
+            res[name] = (sa, ok, st)
+        for name, _ in ARMS:
+            sa, ok, st = res[name]
+            pair = lambda o: (int(np.sum(ok & ~o)), int(np.sum(~ok & o)))
+            v1 = pair(res["s1"][1]); vt = pair(res["t"][1])
+            print(f"  {name:10s} │ {row(name, ok, sa, st):60s} │ "
+                  f"{v1[0]:3d}:{v1[1]:<3d} p={sign_p(*v1):<7.3g} {vt[0]:3d}:{vt[1]:<3d} p={sign_p(*vt):.3g}")
+        dump["aime_targets"][str(tg)] = {n: dict(sav=v[0], acc=float(v[1].mean())) for n, v in res.items()}
     print("\n읽는 법")
     print("  · (1) AIME 위치 통제 AUC 가 MATH 와 비슷하면 '순서'는 전이된다.")
-    print("  · (2) MATH τ 의 AIME 절감이 목표에서 크게 벗어나면 보정 실패. AIME τ 열과의 정확도 차이가 보정 실패의 비용.")
+    print("  · (2) MATH 설정을 그대로 썼을 때. 절감을 AIME 오라클 대비로 읽을 것(100% 를 크게 넘으면 commit 전에 자른 문제가 많다).")
+    print("  · (3) τ 만 AIME 에 맞춘 참고값. (2) 와 (3) 의 차이가 보정 실패의 비용, (3) 에서도 지면 순서(표현) 문제.")
     print("  · 소거 팔(+t)이 s1 보다 MATH τ 에서 덜 어긋나면 그게 위치 불변성의 기여. t 자체도 캡 8k→32k 로 분포가 바뀐다는 점에 유의.")
     print("  · 짝비교 a:b = 이 팔만 맞힘 : 상대만 맞힘 (AIME 150문제, 같은 문제끼리). 절감이 다른 팔끼리는 정확도만 비교하지 말 것.")
     if a.dump:
