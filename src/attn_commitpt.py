@@ -145,18 +145,10 @@ def main():
         ps = r.get("probes") or []
         if not ps:
             return None
-        reps, cls = [], []
-        for s_ in [p["ans"] for p in ps] + [r.get("pred")]:
-            for i, q in enumerate(reps):
-                if eqc(s_, q):
-                    cls.append(i); break
-            else:
-                reps.append(s_); cls.append(len(reps) - 1)
-        pc, fc = cls[:-1], cls[-1]
-        j = len(pc)
-        while j > 0 and pc[j - 1] == fc:
+        j = len(ps)
+        while j > 0 and eqc(ps[j - 1]["ans"], r.get("pred")):
             j -= 1
-        return ps[j]["t"] if j < len(pc) else None
+        return ps[j]["t"] if j < len(ps) else None
 
     def group_of(r):
         if r["_commit"] is not None:

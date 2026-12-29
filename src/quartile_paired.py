@@ -110,18 +110,10 @@ def commit_of(rows):
         ps = r.get("probes", [])
         if not ps:
             out[r["ex_id"]] = None; continue
-        reps, cls = [], []
-        for s in [p["ans"] for p in ps] + [r["pred"]]:
-            for i, q in enumerate(reps):
-                if _eq(s, q):
-                    cls.append(i); break
-            else:
-                reps.append(s); cls.append(len(reps) - 1)
-        pc, fc = cls[:-1], cls[-1]
-        j = len(pc)
-        while j > 0 and pc[j - 1] == fc:
+        j = len(ps)
+        while j > 0 and _eq(ps[j - 1]["ans"], r["pred"]):
             j -= 1
-        out[r["ex_id"]] = ps[j]["t"] if j < len(pc) else None
+        out[r["ex_id"]] = ps[j]["t"] if j < len(ps) else None
     return out
 
 
