@@ -1,0 +1,7 @@
+[채점] grade2.eq_math3
+/home/miyeon/miniconda3/envs/cot-quant/lib/python3.10/site-packages/sympy/parsing/latex/_parse_latex_antlr.py:23: UserWarning: antlr4.error.ErrorListener module is not installed
+  ErrorListener = import_module('antlr4.error.ErrorListener',
+문제 500, 그룹 A 403, B 95, C 2, 층 36개, 장치 NVIDIA RTX A6000
+  학습 행 (폴드 평균) 기준       commit 후 57,679, 전 21,609
+  학습 행 (폴드 평균) B 제외     commit 후 39,939, 전 10,254
+  학습 행 (폴드 평균) B 끝 제외   commit 후 39,939, 전 21,609
