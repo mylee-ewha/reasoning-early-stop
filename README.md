@@ -1,189 +1,278 @@
 # Reasoning LLM Early Stop
 
-추론 모델이 답을 이미 굳힌 뒤에도 계속 생성하는 문제를 다룬다.
-**학습된 선형 판독기(detector)** 로 "답이 굳었다"를 hidden state 에서 읽어 발화하고,
-**V 캐시 섭동** 으로 그 발화를 검증한 뒤, 통과하면 멈추고 아니면 되돌려 생성을 이어 간다(가역 정지).
+Reasoning models often keep generating long after their answer has settled.
+This project reads "the answer has settled" from hidden states with a **learned linear detector**, then checks each firing with a **verifier**.
+If the check passes, generation stops. If it fails, the KV cache is rolled back and generation continues (**reversible stopping**).
 
-- 모델: Qwen3-8B (thinking mode, 그리디 생성, max_new 8192)
-- 벤치마크: MATH-500
-- 현재 상태와 수치: `docs/` 참고 (detector E1~E3 정리 등)
+- **Model:** Qwen3-8B (thinking mode, greedy decoding)
+- **Benchmarks:** MATH-500 (`max_new` 8,192) for training and evaluation, AIME-150 (`max_new` 32,768) for transfer
+- **Status:** research code. Detectors and verifiers are evaluated **offline**, by replaying stored generations. The full loop below does not run live yet.
 
 ```
-생성 중 문단 경계 ──▶ ① Fire     detector 점수 w·h ≥ τ ?   (아니면 계속 생성)
-                       ② Close    캐시 포크 → "\n</think>\n\nFinal Answer: \boxed{" 주입
-                       ③ Read     답 읽기 (발화 1회당 약 15.8 토큰)
-                       ④ Verify   V 캐시 섭동으로 답이 굳었는지 확인   ← 아직 오프라인 단계
-                       ⑤ Pass → 멈추고 답 출력 / Fail → 롤백(cache.crop) 후 계속 생성
+paragraph boundary ──▶ ① Fire     detector score > 0 ?  (otherwise keep generating)
+                       ② Close    fork the cache, append "\n</think>\n\nFinal Answer: \boxed"
+                       ③ Read     decode the answer (about 16 tokens per firing)
+                       ④ Verify   is the answer settled?  (clean confidence, or KL under V-cache noise)
+                       ⑤ Pass → stop and output the answer
+                          Fail → roll back (cache.crop) and keep generating
 ```
+
+| Component | Role |
+|---|---|
+| Detector | Decides **when** to check. Linear, reads the hidden state only, adds no forward pass. |
+| Verifier | Decides whether it is **safe** to stop. |
+| Rollback | Bounds the cost of a wrong firing to one answer read. |
 
 ---
 
-## 폴더 구조
+## Key definitions
+
+**Probe.** A forced early answer: the think block is closed at a paragraph boundary and the answer is read. The main generation is not affected.
+
+**Commit.** The first probe from which the answer stays equal to the model's *own* final answer until the end. It does not depend on the gold answer.
+
+**Problem groups**
+
+| Group | Meaning |
+|---|---|
+| A | Finished, and has a commit point |
+| B | Cut off at the token limit |
+| C | Finished, but the last probe answer differs from the final answer |
+
+**Detector threshold.** The detector is trained with −1 before commit and +1 after, so the class midpoint is 0. The rule is always **score > 0**. The threshold is never tuned to a target saving or a number of checks. To suppress single-row spikes, the score is aggregated over recent rows (mean of the last 8 rows, or 4 positive rows in a row).
+
+> `quartile_paired.py` and the scripts that read its `stops_*.json` files are older. They choose a threshold τ for a target saving (`--targets`) and are kept for comparison.
+
+**Detector variants**
+
+| Name | Training rows | Position handling |
+|---|---|---|
+| `s1` | 12 rows before and after commit | None |
+| `label3` | All rows with a usable label, weighted per problem | None (reads position) |
+| `posbal` | Same as `label3` | Positive and negative weights balanced within 10 relative-position bins |
+| LEACE | Same as `label3` | Relative position erased linearly from the features |
+| Conditional LEACE | Same as `label3` | Relative position erased separately within pre-commit and post-commit rows |
+
+**Verifiers**
+
+| Name | Passes when | Notes |
+|---|---|---|
+| Clean confidence | log(1 − p) ≤ −12, where p is the probability of the answer's first tokens | No extra forward pass. −14 is *stricter*, −10 is *looser*. |
+| KL | KL between clean and noise-perturbed answer distributions ≤ 8.34e-8 (cell `18\|2`: layer 18, noise scale 2) | Needs extra forward passes. Measured with the old readout phrase. |
+
+**Baseline.** Always compare with a periodic checker (check every *k* paragraphs, no detector) that uses a similar number of checks.
+
+---
+
+## Repository layout
 
 ```
 .
 ├── README.md
-├── environment.yml        # conda 환경 (아래 "환경" 참고)
-├── src/                   # 실행 코드 — 전부 이 폴더 안에서 서로 import 한다
-│   ├── run_commit_math.py   ① 생성 + probe + hidden state 덤프 수집
-│   ├── grade2.py            채점기 (eq_math2). 다른 스크립트가 import
-│   ├── window_fit.py        진단: ±K 창에 들어가는 예제 수 (덤프 안 읽음)
-│   ├── label_shift.py       진단: 구/신 데이터의 commit_step 비교
-│   ├── probe_commit.py      ② detector 신호 검정 (판독기·특징 비교, E1~E3)
-│   ├── quartile_paired.py   ③ 배포 평가 (길이 사분위 안 fixed_T 짝비교)
-│   └── vnoise_pretest.py    ④ V 캐시 노이즈 섭동 검증 (GPU)
-├── scripts/               # 실행 명령 모음 (.sh)
-├── docs/                  # 정리 문서, 발표 자료
-├── results/               # 작은 결과물만 커밋 (로그, w/traj npz, json)
+├── environment.yml          # conda environment (Python version only)
+├── requirements-lock.txt    # pinned Python packages
+├── src/                     # all scripts; they import each other from this folder
+├── results/                 # small outputs only (logs, json, npz)
 │   ├── collect/  detector/  deploy/  vnoise/
-├── data/                  # ★ git 에 올리지 않음 — 서버 공유 경로 사용
-└── legacy/                # ★ git 에 올리지 않음 — 닫힌 축의 코드·데이터
+│   └── groups/   attn/      transfer/  diagnose/
+├── data/                    # NOT in git (see "Data")
+└── legacy/                  # NOT in git
 ```
 
-**`src/` 를 하위 폴더로 나누지 않는 이유**: 스크립트들이 `from grade2 import eq_math2` 처럼
-같은 폴더의 파일을 import 한다. 파이썬은 실행한 스크립트의 폴더에서 import 를 찾으므로
-`python src/xxx.py` 로 실행하면 코드 수정 없이 동작한다.
+`src/` is kept flat on purpose. Scripts import each other by file name (`from grade2 import ...`), and Python looks in the folder of the script being run, so `python src/xxx.py` works without any path setup.
+
+| Step | Script | What it does |
+|---|---|---|
+| Collect | `run_commit_math.py` | Generate, probe, and dump hidden states (GPU) |
+| | `reread_boxed.py` | Re-read stored generations with the new readout phrase and dump all 36 layers (GPU) |
+| Grading and labels | `grade2.py` | Graders `eq_math2` and `eq_math3` |
+| | `check_grader3.py` | Checks `eq_math3` for false matches |
+| | `group_subdivide.py` | Splits problems into groups A/B/C and subgroups |
+| | `oracle_pointwise.py` | Upper bound on token saving |
+| | `label_shift.py`, `window_fit.py` | Label and window-size diagnostics |
+| Detector signal | `probe_commit.py` | Tests whether hidden states carry a commit signal, against fake commits |
+| | `pos_auc.py` | How much a detector score depends on position |
+| | `ac_overlap.py` | Overlap between group A and group C hidden states |
+| Stopping rules (tuned τ) | `quartile_paired.py` | Paired evaluation within length quartiles |
+| | `combine_stops.py`, `combine_time.py` | Combine two scores, or a score with elapsed tokens |
+| | `loss_audit.py`, `diagnose_stop.py` | Why stopping loses accuracy |
+| Stopping rules (score > 0) | `zero_rule.py` | Fixed zero threshold with pooling over time |
+| | `loss_velocity.py` | Loss breakdown and hidden-state velocity features |
+| | `vector_pool.py` | Pools several detectors into one decision |
+| | `vector_len.py` | Also erases chain length |
+| | `leace_dim.py` | LEACE with different PCA sizes, or no PCA |
+| | `leace_layers.py` | Conditional LEACE without PCA on every layer |
+| Verifier | `vnoise_pretest.py`, `vnoise_sep.py` | Sensitivity checks for V-cache noise |
+| | `vnoise_curve.py` | KL and confidence at every probe point (GPU) |
+| | `verify_cost.py` | Number of verifier calls per problem |
+| Transfer | `transfer_aime.py` | Apply the MATH detector to AIME unchanged |
+| Attention | `attn_commit.py`, `attn_commitpt.py`, `attn_pt_analyze.py`, `attn_pt_heads.py` | Do later tokens attend to the commit point? |
+
+Each script's docstring gives its question, criteria, and exact command.
 
 ---
 
-## 환경
+## Setup
 
 ```bash
 conda env create -f environment.yml
 conda activate cot-quant
+pip install -r requirements-lock.txt --extra-index-url https://download.pytorch.org/whl/cu124
 ```
 
-주요 패키지: `torch`, `transformers`, `numpy`, `scipy`, `scikit-learn`, `sympy`, `safetensors`, `huggingface_hub`
-(정확한 버전은 `environment.yml`)
-
-모델 가중치는 HF 캐시(`~/.cache/huggingface/hub/models--Qwen--Qwen3-8B`)를 쓴다.
+Main versions: Python 3.10, `torch` 2.6.0 (CUDA 12.4), `transformers` 4.57.3, `scikit-learn` 1.7.2, `sympy` 1.13.1.
+Model weights are read from the Hugging Face cache (`Qwen/Qwen3-8B`).
 
 ---
 
-## 데이터
+## Data
 
-데이터는 git 에 없다. 서버의 공유 경로에서 `data/` 로 링크해서 쓴다.
+Data files are not in git. Link the shared folder on the server:
 
 ```bash
-ln -s <공유 경로>/data data        # TODO: 공유 경로 기입
+ln -s <SHARED_PATH>/data data        # TODO: fill in the shared path
 ```
 
-| 파일 | 내용 | 크기 |
+The MATH-500 problems are downloaded from Hugging Face (`HuggingFaceH4/MATH-500`) when no `--data-file` is given or the file does not exist.
+
+### MATH-500
+
+| File | Contents | Size |
 |---|---|---|
-| `sig_para500.jsonl` | 500문제 생성 결과. 예제별 `text`, `pred`, `gold`, `fin`, `think_len`, `probes_arms`(A/B/C/D), `feat.commit_step` | |
-| `sig_para500.jsonl.h.f16` | hidden state 덤프 `[104676, 6, 4096]` fp16 | 5.1 GB |
-| `sig_para500.jsonl.meta.jsonl` | 덤프 행마다 `ex_id, t, para, grid` | |
-| `sig_para500.jsonl.dumpinfo.json` | 덤프에 담긴 모델 층 `[9, 18, 27, 31, 35, 36]` | |
-| `sig_para500.jsonl.prefill.f16` | | |
-| `math500_baseline.jsonl` | 베이스라인 실행 | |
+| `sig_para500.jsonl` | 500 generations: `text`, `pred`, `gold`, `fin`, `think_len`, `probes`, `probes_arms`, ... | |
+| `sig_para500.jsonl.h.f16` | Hidden states `[104676, 6, 4096]`, fp16, layers 9, 18, 27, 31, 35, 36 | 5.1 GB |
+| `sig_para500_boxed.jsonl` | The same generations, with probes re-read using the new phrase (498 problems) | |
+| `sig_para500_boxed.jsonl.h.f16` | Hidden states `[104085, 36, 4096]`, fp16, layers 1 to 36 | 31 GB |
+| `sig_para500_boxed.jsonl.conf.jsonl` | Per-token answer probabilities and top-5 candidates. A copy is in `results/collect/`. | 10 MB |
+| `*.meta.jsonl` | `ex_id` and `t` for each dump row | |
+| `*.dumpinfo.json` | Layers stored in the dump | |
 
-- 덤프와 메타 파일은 jsonl 경로 뒤에 확장자를 붙여서 찾는다. **같은 폴더에 같이 두면 된다.**
-- 덤프 행 = probe 와 무관하게 32토큰마다 + 모든 문단 경계(`\n\n`)에서 저장한 hidden state. 행 간격 중앙 약 18토큰.
-- probe(답 읽기)는 직전 probe 이후 200자 이상 쌓인 뒤의 첫 `\n\n` 에서, 경계가 없으면 1,200자에서 강제로 찍는다.
+- Scripts find the dump, meta, and dumpinfo files by appending the suffix to the `.jsonl` path. **Keep them in the same folder.**
+- Hidden states are saved every 32 tokens and at every paragraph boundary (`\n\n`). The median gap between rows is 18 tokens.
+- Problems 120 and 269 are missing from the `boxed` files because re-tokenizing their stored text does not reproduce the original token positions.
+
+### Readout phrase
+
+| | Phrase ends with | Full-generation accuracy | A / B / C |
+|---|---|---|---|
+| Old | `\boxed{` | 93.2% | 396 / 94 / 8 |
+| New | `\boxed` | 94.6% | 402 / 94 / 2 |
+
+(Same 498 problems, grader `eq_math3`.)
+
+Qwen3 has single tokens such as `{-`, `{\`, and `{(`. If the phrase already contains `{`, the model cannot start negative numbers, fractions, or tuples the way it normally does. The new phrase lets the model write `{` itself. **Use the `boxed` files for new experiments.** `run_commit_math.py` still collects with the old phrase, so run `reread_boxed.py` after it.
+
+### AIME-150
+
+Pass the folder with `--aime-dir <AIME_DIR>`. It must contain `aime_greedy.jsonl`, `hidden_index.json`, and `hidden/<ex_id>.npy`. Only layer 36 is available.
 
 ---
 
-## 실행
+## Usage
 
-모든 명령은 저장소 최상위에서 실행한다. 로그를 `tee` 로 남길 때는 **`python -u`** 를 붙인다
-(안 붙이면 출력이 버퍼에 쌓여 멈춘 것처럼 보인다).
+Run everything from the repository root.
 
-### ① 수집 (GPU)
+- **Set `CAVES_GRADER=eq_math3`.** The default is still `eq_math2`, which gives slightly different labels and does not match the current results.
+- Use `python -u` when piping to `tee`. Otherwise the output is buffered and the run looks frozen.
+
+### 1. Collect (GPU)
 
 ```bash
-# TODO: sig_para500 을 만든 실제 명령을 results/collect/para500.log 상단에서 확인해 그대로 기입
 python -u src/run_commit_math.py --model Qwen/Qwen3-8B --n 500 \
-  --probe-mode para --arms A,B,C,D \
-  --dump-hidden --dump-layers 9 18 27 31 35 36 --sig-every 32 \
+  --probe-mode para --para-min-chars 300 --arms A,B,C,D \
+  --signals --sig-every 32 --dump-hidden --dump-layers 9 18 27 31 35 36 \
   --out data/sig_para500.jsonl | tee results/collect/para500.log
 ```
 
-자체검증 T1~T7 이 먼저 돈다. 특히 T4 는 probe 를 켜고 끈 생성의 토큰열이 같은지 확인한다(probe 가 본 생성을 오염시키지 않음).
+Self-tests T1 to T7 run first. T4 checks that probing does not change the main generation.
+A probe is taken at the first `\n\n` after at least 300 characters since the last probe, or after 1,200 characters if there is no boundary.
 
-### 진단 (CPU, 수 초)
+### 2. Re-read with the new phrase and dump all layers (GPU)
 
 ```bash
-python src/window_fit.py data/sig_para500.jsonl        # ±K 창 선택
+# Smoke test on 3 problems
+python -u src/reread_boxed.py --model Qwen/Qwen3-8B --src data/sig_para500.jsonl \
+  --n 3 --out data/smoke_boxed.jsonl
+
+# Full run (needs about 31 GB of disk; add --resume to continue an interrupted run)
+python -u src/reread_boxed.py --model Qwen/Qwen3-8B --src data/sig_para500.jsonl \
+  --out data/sig_para500_boxed.jsonl | tee results/collect/para500_boxed.log
+
+# Summary (CPU)
+CAVES_GRADER=eq_math3 python src/reread_boxed.py --analyze data/sig_para500_boxed.jsonl
 ```
 
-### ② detector 신호 검정 (CPU)
+Nothing is generated again. The script first checks that the old phrase reproduces the stored answers and hidden states, and stops if it does not.
+
+### 3. Detectors with a fixed zero threshold
 
 ```bash
-# 기본: ridge, 세 층, matched/uniform 귀무 둘 다
+# PCA size vs. no PCA, on MATH and AIME (CPU)
+CAVES_GRADER=eq_math3 python -u src/leace_dim.py data/sig_para500.jsonl \
+  --aime-dir <AIME_DIR> | tee results/diagnose/leace_dim.log
+
+# Every layer, new labels, clean-confidence verifier (GPU, about 4 GB; add --resume to continue)
+CAVES_GRADER=eq_math3 python -u src/leace_layers.py data/sig_para500_boxed.jsonl \
+  | tee results/diagnose/leace_layers.log
+```
+
+### 4. KL verifier measurements (GPU)
+
+```bash
+python -u src/vnoise_curve.py --model Qwen/Qwen3-8B --out data/sig_para500.jsonl \
+  --save results/vnoise/vnoise_curve.jsonl --resume | tee results/vnoise/vnoise_curve.log
+```
+
+Use the same problem file and `--data-n` as in collection. `--dry-run` checks the inputs without loading the model.
+
+### 5. Detectors with a tuned τ (CPU, for comparison)
+
+```bash
+# s1
+CAVES_GRADER=eq_math3 python -u src/quartile_paired.py data/sig_para500.jsonl \
+  --layer 36 --pca 256 --targets 0.3,0.5 --no-diag \
+  --kl results/vnoise/vnoise_curve.jsonl --kl-cell "18|2" \
+  --dump-stops results/deploy/stops_L36_g3_{tgt}.json | tee results/deploy/qp_L36_g3.log
+```
+
+| Variant | Add these options |
+|---|---|
+| `label3` | `--label3` |
+| `posbal` | `--label3 --label3-weight posbal` |
+| LEACE | `--label3 --erase rel` |
+
+Change the `--dump-stops` and log names for each variant so that earlier results are not overwritten.
+
+### 6. Commit signal test (CPU)
+
+```bash
 python -u src/probe_commit.py data/sig_para500.jsonl --layers 18 27 36 --K 12 \
   --nnull 100 --drop-extreme 10 | tee results/detector/base.log
-
-# 센터링(예제 안 평균 제거) + 잘 규제된 판독기
-python -u src/probe_commit.py data/sig_para500.jsonl --layers 36 --K 12 \
-  --nnull 100 --drop-extreme 10 --null matched --center-ex \
-  --pca 256 --model ridge logreg | tee results/detector/e1c_L36.log
 ```
 
-주요 옵션
-
-| 옵션 | 뜻 |
-|---|---|
-| `--K` | commit 앞뒤로 쓰는 **덤프 행** 수 (토큰 수 아님). 12 = 앞 12행 y=0, 뒤 12행 y=1 |
-| `--nnull` | 가짜 commit 반복 수. 경험적 p 하한 = 1/(N+1). 3층 Bonferroni 면 N ≥ 60 필요 |
-| `--null` | `matched`: 다른 예제의 commit 상대위치를 빌림(위치 분포 보존). `uniform`: 균등 |
-| `--center-ex` | 예제 안 24행 평균을 빼서 예제 사이 차이 제거 |
-| `--drop-extreme 10` | 노름이 중앙값의 10배를 넘는 행 제외 (massive activation, fp16 오버플로) |
-| `--model` | `dom ridge logreg mlp rbf` 중 여러 개. 같은 귀무 추첨 위에서 비교 |
-| `--pca` | 모든 판독기에 같은 PCA 차원 (mlp/rbf 는 0 이면 256) |
-| `--feat` | `snap,delta,local,global` (과거만 쓰는 인과 특징) |
-| `--traj`, `--save-w` | 홀드아웃 궤적 정렬 / 학습된 w 저장 |
-
-결과 읽는 법: **진짜 AUC 가 아니라 Δ = 진짜 − 가짜평균** 으로 비교한다. 판독기가 위치만 읽어도 가짜 AUC 가 0.5 보다 높게 나온다.
-
-### ③ 배포 평가 (CPU)
-
-```bash
-python -u src/quartile_paired.py data/sig_para500.jsonl --layer 36 --K 12 --folds 5 \
-  --targets 0.3,0.5,0.7 --drop-extreme 10 --tol 0.05 --early-t 256 --seed 0 \
-  | tee results/deploy/qp_L36.log
-
-# detector 를 ridge + PCA256 으로
-python -u src/quartile_paired.py data/sig_para500.jsonl --layer 36 --K 12 --folds 5 \
-  --targets 0.3,0.5,0.7 --drop-extreme 10 --tol 0.05 --early-t 256 --seed 0 \
-  --pca 256 | tee results/deploy/qp_pca256_L36.log
-```
-
-네 팔을 같은 절감률에서 예제 단위로 짝지어 비교한다: fixed_T / 오라클 길이×ρ / 예측 길이×ρ / +검증기(gold, 상한).
-채점은 전부 `grade2.eq_math2`. 처음 실행은 채점이 오래 걸린다.
-
-### ④ V 캐시 섭동 (GPU)
-
-```bash
-python -u src/vnoise_pretest.py --model Qwen/Qwen3-8B \
-  --out data/sig_para500.jsonl --script src/run_commit_math.py \
-  --data-file <MATH-500 파일> --data-n 500 \
-  --n 200 --reps 5 --cs 0.25,0.5,1.0,2.0 --layers 18 all \
-  --save results/vnoise/vnoise.json | tee results/vnoise/vnoise.log
-```
-
-- `--script` 는 기본값이 옛 경로(`out/run_commit_math.py`)라 **반드시 `src/run_commit_math.py` 로 지정**한다.
-- `--data-file`, `--data-n` 은 수집 때와 같아야 한다(`--n` 이 다르면 셔플 순서가 달라져 `ex_id` 가 어긋난다). TODO: 파일 경로 기입
-- `--dry-run` 으로 모델 없이 접두사 복원 가능 여부만 먼저 확인할 수 있다.
-- 판정은 집계 비가 아니라 **예제 안 짝지은 차이차(DiD)** 로 한다: `[log post − log pre] − [log c1 − log c0]`.
+Compare **Δ = real AUC − mean fake-commit AUC**, not the raw AUC. A detector that only reads position also scores above 0.5 on fake commits.
 
 ---
 
-## 알아둘 함정 (전부 실제로 당한 것)
+## Pitfalls
 
-- **Qwen3 종료 토큰**: `tok.eos_token_id`(`<|endoftext|>`)와 실제 종료(`<|im_end|>`)가 다르다. 하나만 보면 모든 예제가 max_new 까지 간다.
-- **`hidden_states[-1]` 은 이미 `model.norm()` 뒤**다. 다시 norm 하면 가중치가 두 번 곱해진다.
-- **`dump[:, L]` = `model.layers[L-1]` 의 출력.** 덤프 인덱스 36(모델 층 36)은 final norm 뒤라 V 가 없다.
-- **`commit_step` 은 gold 가 아니라 모델 자신의 최종 답 기준.** gold 로 잡으면 오답 예제가 전부 빠져 표본이 쉬운 문제로 쏠린다.
-- **h 에 공분산·PCA·k-means 를 걸기 전에 극단 노름 행을 뺄 것.** d2276 하나가 제곱노름의 99.1%.
-- **`--resume` 과 `--n`**: `--n` 이 다르면 문제 순서가 달라진다. 다른 `--out` 이름을 쓸 것.
-- **저장 텍스트를 재토큰화하면 길이가 `gen_len` 보다 1 작다**(`</think>` 가 빠짐). 전체를 한 번 토큰화한 뒤 앞 t 개를 쓸 것.
-- **sdpa 와 eager 는 수백 스텝 안에 토큰이 갈라진다.** probe 와 신호는 같은 실행에서 뽑을 것.
+- **Qwen3 has two end tokens.** `tok.eos_token_id` and the token that actually ends a turn (`<|im_end|>`) can differ. Check both, or every problem runs to the token limit.
+- **`hidden_states[-1]` is already after `model.norm()`.** Do not normalize it again.
+- **Layer L in the dump is the output of `model.layers[L-1]`.** Layer 36 is taken after the final norm.
+- **Remove rows with extreme norms** before computing covariance, PCA, or k-means on raw hidden states. A few massive-activation dimensions can dominate everything.
+- **Position is a shortcut.** Commit points cluster late in the chain, so a detector can score well by reading progress alone. Report position-controlled or within-problem AUC.
+- **Different `--n` means different problems.** If `--n` is smaller than the dataset, the problems are shuffled first. Use a different `--out` name.
+- **Check token counts when re-tokenizing stored text.** The result can differ from the generated tokens by a few positions.
+- **`sdpa` and `eager` attention diverge** within a few hundred steps. Take probes and signals from the same run.
+- **`\frac` and `\dfrac` are the same answer.** Do not count the split between them as low confidence.
 
 ---
 
-## 협업 규칙
+## Conventions
 
-- `data/`, `legacy/`, 덤프 파일(`*.f16`, `*.f32`)은 **절대 커밋하지 않는다.** 한 번 들어가면 지워도 이력에 남는다. 커밋 전에 `git status` 로 확인.
-- 결과 로그는 `results/<단계>/` 에 남기고, 어떤 명령으로 만들었는지 `scripts/` 에 같이 남긴다.
-- 핵심 코드(`probe_commit.py`, `quartile_paired.py`)를 바꿀 때는 **옵션을 안 주면 예전과 같은 출력**이 나오게 유지한다. 바꾼 뒤 기존 로그와 diff 해서 확인.
-- 새 실험은 가설과 판정 기준을 먼저 적고 돌린다.
+- **Never commit** `data/`, `legacy/`, or dump files (`*.f16`, `*.f32`). They stay in the history even after deletion. Run `git status` before each commit.
+- **Never commit API keys** or other secrets.
+- Save logs under `results/<step>/`, and keep the exact command in the script's docstring.
+- When changing shared code (`probe_commit.py`, `quartile_paired.py`), the output **without new options must stay the same**. Compare with an existing log.
+- Write the hypothesis and the pass/fail criteria **before** running an experiment.
+- Every results table must state the threshold rule, its value, and which verifier was used.
