@@ -48,13 +48,23 @@ def first_char(txt):
 
 
 def conf_of(steps):
-    """steps = [[토큰, log p, log(1−p), 상위 후보], ...] → log(1 − 곱)."""
+    """steps = [[토큰, log p, log(1−p), 상위 후보], ...] → log(1 − 곱). 첫 숫자나 글자까지 곱한다.
+    \\frac / \\dfrac / \\tfrac 은 같은 답이므로 그 갈림(역슬래시 다음의 d, t, frac)은 세지 않고, 닫는 괄호도 답이 아니므로 뺀다."""
     s, txt = 0.0, ""
-    for tk, lp, *_ in steps:
-        s += lp; txt += tk
+    for tk, lp, _, alt in steps:
+        if tk.strip()[:1] == "}":
+            break
+        if not (txt.endswith("\\") and tk in ("d", "t", "frac") and alt and alt[0][0] in ("d", "t", "frac")):
+            s += lp
+        txt += tk
         if first_char(txt):
             break
     return math.log(max(-math.expm1(s), 1e-30))
+
+
+def load_boxed(path):
+    """conf.jsonl 의 steps 로 확신도를 다시 계산한다 → {ex_id: {t: log(1−p)}}"""
+    return {c["ex_id"]: {p["t"]: conf_of(p["steps"]) for p in c["points"]} for c in jl(path)}
 
 
 def main():
@@ -219,7 +229,7 @@ def analyze(path):
     print(f"[채점] {GRADER}")
     if GRADER != "grade2.eq_math3":
         sys.exit("CAVES_GRADER=eq_math3 를 붙여서 실행할 것")
-    R = jl(path); C = {c["ex_id"]: {p["t"]: p["l1mp"] for p in c["points"]} for c in jl(path + ".conf.jsonl")}
+    R = jl(path); C = load_boxed(path + ".conf.jsonl")
     one = {r["ex_id"]: np.zeros(0, int) for r in R}
     E = {k: build_EX([{**r, "probes": r[f]} for r in R], one, one) for k, f in (("기존", "probes_old"), ("새것", "probes"))}
     G = {k: [grp(e) for e in v] for k, v in E.items()}

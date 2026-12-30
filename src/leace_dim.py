@@ -67,7 +67,7 @@ def solve(T, G, g, m, W, sy, alpha):
     return b, (sy - m @ b) / W
 
 
-def train(EX, tr, A, idx, dims, seed, log):
+def train(EX, tr, A, idx, dims, seed, log, erase=ERASE, ref=True, errs=None):
     """한 폴드. 반환: 점수 함수(원시 X → (행, 팔)), 팔 이름"""
     R, ys, w, _, rp, _ = label3_rows(EX, tr, idx, None, 1, "example", 0)
     rows = np.concatenate(R)[:, 0].astype(np.int64); y01 = ys[0].astype(int); y = y01 * 2.0 - 1; n = len(y)
@@ -92,6 +92,8 @@ def train(EX, tr, A, idx, dims, seed, log):
     B, b0, names = [], [], []
     for d in dims:
         for e, zc in zip(ERASE, ZC):
+            if e not in erase:
+                continue
             if d:                                                # PCA d, 성분마다 분산 1 → LEACE 는 직교 투영
                 k = min(d, int((ev > 1e-10 * ev[0]).sum())); T = V[:, :k] / np.sqrt(ev[:k]); U, s, _ = np.linalg.svd(T.T @ zc, full_matrices=False)
                 U = U[:, s > 1e-10 * s.max()]; T = T - (T @ U) @ U.T
@@ -105,7 +107,9 @@ def train(EX, tr, A, idx, dims, seed, log):
                 err.append((yv2 - 2 * (b @ gV[:, 0] + c * sv) + b @ GV @ b + 2 * c * (b @ gV[:, 1]) + c * c * Wv) / Wv)
             al = ALPHAS[int(np.argmin(err))]; b, c = solve(T, GA, gA[:, 0], gA[:, 1], Wa, sa, al)
             nm = f"{e} {'PCA' + str(d) if d else 'PCA없음'}"; names.append(nm); B.append(T @ b); b0.append(c); log.setdefault(nm, []).append(f"{al:.0e}({min(err):.3f})")
-            if d == dims[0] and e == "LEACE":
+            if errs is not None:
+                errs[nm] = float(min(err))
+            if ref and d == dims[0] and e == "LEACE":
                 Z = np.concatenate([((A[rows[s:s + 8192]].astype(np.float64) - mu) / sd @ T).astype(np.float32) for s in range(0, n, 8192)])
                 m = RidgeClassifierCV(alphas=(1e1, 1e2, 1e3, 1e4, 1e5)).fit(Z, y01, sample_weight=w)
                 names.append(f"기존 재현 LEACE PCA{d}"); B.append(T @ m.coef_.ravel()); b0.append(float(m.intercept_[0])); log.setdefault(names[-1], []).append(f"{m.alpha_:.0e}")
